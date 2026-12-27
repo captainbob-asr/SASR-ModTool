@@ -628,6 +628,8 @@ Needs the retail CommonHud atlas (it holds both sprite sets). Other prompts (pau
 - `walk_centreline` got an `open_end` mode; `ps3track.Conv` accepts a template tree index and no untextured template.
 
 ## 1.48.58
+- New `spc-to-pc-track`: Sonic & All-Stars Racing Transformed track (`.cpu.spc` + `.gpu.spc` + `.navpc`) -> PC (original game) `.zif/.zig`. Uses the level models and diffuse textures, the car-only racing line of the navigation file, and generates collision, lap data, cameras and item boxes like `mobile-to-pc-scratch`. Only the car lap is built (Transformed tracks branch for boat/plane); animated props are not placed. Untested in game.
+- Collision builder: octree is coarsened automatically when a mesh would need more than 65535 nodes.
 - X360 packfile.xpac: names for the `Tracks/<track>_<easy|medium|hard>_PCRT_SH_Data.zif/.zig` files and `Tracks/JSR_Traffic.zif/.zig` (50 more entries named).
 
 - `.xpac` unpacking now gives the Xbox 360 per-track shader caches their real names: `ShaderCache/<track>~46_0.VScache` and `ShaderCache/<track>~65_0.PScache` (every difficulty and `_4p` variant, the three arenas, `podium`). The names were recovered from the name hash against the track list of the PC `ShaderCache/*.sc` files.

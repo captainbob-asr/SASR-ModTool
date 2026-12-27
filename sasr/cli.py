@@ -202,6 +202,17 @@ def main(argv=None):
     p.add_argument("--road-width", type=float, default=None, help="road width in mobile units, when the automatic estimate is wrong (wide plazas make it too large)")
     p.add_argument("--start-back", type=float, default=0.0, help="put the starting grid this many road widths behind the start line (the lap trigger stays on the line)")
     p.add_argument("--brightness", type=float, default=0.8, help="texture brightness (default 0.8: the PC game lights tracks brighter than the mobile one, so pale textures turn pure white at 1.0)")
+    p = sub.add_parser("spc-to-pc-track", help="Sonic & All-Stars Racing TRANSFORMED track (.cpu.spc + .gpu.spc + .navpc) -> PC (original game) track .zif/.zig on the bundled template: level models + textures, car racing line, generated collision / lap data (untested in game)")
+    p.add_argument("cpu_spc"); p.add_argument("gpu_spc"); p.add_argument("navpc"); p.add_argument("out_zif"); p.add_argument("out_zig")
+    p.add_argument("--scale-factor", type=float, default=1.0, help="extra size factor on top of the automatic scale (road = 35 units wide)")
+    p.add_argument("--line", type=int, default=None, help="index of the navigation racing line to drive (default: the first car-only loop)")
+    p.add_argument("--reverse", action="store_true", help="drive the lap in the opposite direction")
+    p.add_argument("--models", default=None, help="comma separated model names / hex offsets to use instead of the automatic choice")
+    p.add_argument("--checkpoints", type=int, default=3)
+    p.add_argument("--max-tex", type=int, default=512, help="largest texture size (default 512)")
+    p.add_argument("--compress", action="store_true", help="save both files zlib-compressed (about 7x smaller)")
+    p.add_argument("--start-back", type=float, default=0.0)
+    p.add_argument("--brightness", type=float, default=0.8)
     p = sub.add_parser("coli-export-obj", help="PC track .zif: export the COLI collision mesh as OBJ")
     p.add_argument("zif"); p.add_argument("out_obj")
     p = sub.add_parser("coli-replace", help="PC track .zif: rebuild the COLI collision chunk (with its octree) from an OBJ mesh")
@@ -725,6 +736,13 @@ def main(argv=None):
         with tempfile.TemporaryDirectory() as tmp:
             trackscratch.mobile_to_pc(_read(a.sif), _read(a.sig), a.out_zif, a.out_zig, tmp, scale_factor=a.scale_factor, flip=not a.reverse,
                                       checkpoints=a.checkpoints, compress=a.compress, brightness=a.brightness, road_width=a.road_width, start_back=a.start_back)
+    elif a.cmd == "spc-to-pc-track":
+        import tempfile
+        from . import spc2pc
+        with tempfile.TemporaryDirectory() as tmp:
+            spc2pc.convert(a.cpu_spc, a.gpu_spc, a.navpc, a.out_zif, a.out_zig, tmp, scale_factor=a.scale_factor, line=a.line, reverse=a.reverse,
+                           models=set(a.models.split(",")) if a.models else None, checkpoints=a.checkpoints, max_tex=a.max_tex, compress=a.compress,
+                           brightness=a.brightness, start_back=a.start_back)
     elif a.cmd == "coli-export-obj":
         from . import colibuild
         body = colibuild.find_coli(_read(a.zif))

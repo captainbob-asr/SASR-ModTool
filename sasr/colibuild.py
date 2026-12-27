@@ -56,7 +56,8 @@ def weld(positions, tris, digits=4):
     return V, W[ok], np.where(ok)[0]
 
 
-def _octree(tlo, thi, lo, hi):
+def _octree(tlo, thi, lo, hi, leaf=None):
+    leaf = leaf or MAX_LEAF
     nodes, lists = [], []
 
     def rec(idx, lo, hi, d):
@@ -66,8 +67,10 @@ def _octree(tlo, thi, lo, hi):
         me = len(nodes)
         nodes.append(None)
         first = len(lists)
-        if len(ov) <= MAX_LEAF or d >= MAX_DEPTH:
+        if len(ov) <= leaf or d >= MAX_DEPTH:
             lists.extend(ov.tolist())
+            if len(lists) > 4000000 or len(nodes) > 400000:
+                raise MemoryError("octree too large")
             nodes[me] = (len(ov), first, [0] * 8)
             return me
         m = (lo + hi) / 2
@@ -108,7 +111,15 @@ def build(verts, tris, flags=None, hashes=None, bounds=None):
         lo, hi = V.min(0).astype(np.float64), V.max(0).astype(np.float64)
     else:
         lo, hi = np.asarray(bounds[0], np.float64), np.asarray(bounds[1], np.float64)
-    nodes, lists = _octree(tlo, thi, lo, hi)
+    leaf = MAX_LEAF
+    while True:
+        try:
+            nodes, lists = _octree(tlo, thi, lo, hi, leaf)
+            if len(nodes) <= 65535:
+                break
+        except MemoryError:
+            pass
+        leaf *= 2                      # the child indices are 16 bit: fewer, larger leaves for very big collision meshes
     vb = np.concatenate([V, np.ones((len(V), 1), np.float32)], 1).astype(EN + "f4").tobytes()
     tb = bytearray()
     for i in range(len(T)):

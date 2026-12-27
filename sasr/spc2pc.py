@@ -149,6 +149,32 @@ def read_scene(cpu, gpu, nav_pts, models=None, max_tex=512, log=print):
     return scene, geom
 
 
+def limit_collision(geom, C, max_tris=50000, log=print):
+    """The PC collision file indexes triangles and vertices with 16 bits: keep the triangles nearest the racing line (horizontal radius r, height window h,
+    both in Transformed units) with the widest window that fits, and drop the vertices nothing uses."""
+    from scipy.spatial import cKDTree
+    kd = cKDTree(C[:, [0, 2]])
+    parts = []
+    for P, T, n in geom:
+        cen = P[T].mean(1)
+        d, i = kd.query(cen[:, [0, 2]])
+        parts.append((P, T, n, d, np.abs(cen[:, 1] - C[i, 1])))
+    for r, h in ((32, 25), (25, 25), (20, 25), (20, 12), (15, 12), (12, 10), (10, 8), (8, 6)):
+        cnt = sum(int(((d < r) & (dy < h)).sum()) for _P, _T, _n, d, dy in parts)
+        if cnt <= max_tris:
+            break
+    out = []
+    for P, T, n, d, dy in parts:
+        k = (d < r) & (dy < h)
+        if not k.any():
+            continue
+        Tk = T[k]
+        u, inv = np.unique(Tk, return_inverse=True)
+        out.append((P[u], inv.reshape(-1, 3), n))
+    log("collision: kept triangles within %d units (height %d) of the racing line: %d" % (r, h, cnt))
+    return out
+
+
 def convert(cpu_path, gpu_path, nav_path, out_zif, out_zig, folder, scale_factor=1.0, line=None, models=None, checkpoints=3, max_tex=512,
             brightness=0.8, start_back=0.0, compress=False, reverse=False, log=print):
     os.makedirs(folder, exist_ok=True)
@@ -164,7 +190,7 @@ def convert(cpu_path, gpu_path, nav_path, out_zif, out_zig, folder, scale_factor
     log("lap length %.0f units, %d nodes" % (total, len(c)))
     nodes = MT.build_nodes(list(c), list(zip(l, r)), None, None, clip=(0.6, 1.6))
     scene, geom = read_scene(cpu, gpu, C, models, max_tex, log)
-    sgeom = [(P * scale, T, n) for P, T, n in geom]
+    sgeom = [(P * scale, T, n) for P, T, n in limit_collision(geom, C, log=log)]
     sscene = [(name, [(P * scale, T, N, UV, m) for P, T, N, UV, m in prims]) for name, prims in scene]
     donor = TS.bundled_pc_template()
     dz, dg = os.path.join(folder, "donor.zif"), os.path.join(folder, "donor.zig")
