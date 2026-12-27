@@ -628,6 +628,7 @@ Needs the retail CommonHud atlas (it holds both sprite sets). Other prompts (pau
 - `walk_centreline` got an `open_end` mode; `ps3track.Conv` accepts a template tree index and no untextured template.
 
 ## 1.48.58
+- X360 packfile.xpac: names for the `Tracks/<track>_<easy|medium|hard>_PCRT_SH_Data.zif/.zig` files and `Tracks/JSR_Traffic.zif/.zig` (50 more entries named).
 
 - `.xpac` unpacking now gives the Xbox 360 per-track shader caches their real names: `ShaderCache/<track>~46_0.VScache` and `ShaderCache/<track>~65_0.PScache` (every difficulty and `_4p` variant, the three arenas, `podium`). The names were recovered from the name hash against the track list of the PC `ShaderCache/*.sc` files.
 - `.xpac` unpacking now names compiled Xbox 360 shader libraries `.fxo` (entries that contain `ps_3_0` / `vs_3_0` and the shader compiler version) instead of `.bin`.
