@@ -292,11 +292,6 @@ def build_pc(donor_zif, donor_zig, nodes, out_zif, out_zig, folder, road_png=Non
         if not Vs:
             continue
         parts.append([re.sub(r"[^A-Za-z0-9]", "", tname) or "part", np.vstack(Vs), np.vstack(UVs), None, [(k, np.vstack(v)) for k, v in fl.items()]])
-    for name, rgba in mats.items():
-        Image.fromarray(np.asarray(rgba, np.uint8), "RGBA").save(os.path.join(folder, name + ".png"))
-    with open(os.path.join(folder, "scratch.mtl"), "w") as f:
-        for name in mats:
-            f.write("newmtl %s\nKd 1 1 1\nmap_Kd %s.png\n\n" % (name, name))
 
     def groups_of(t):
         return S.tree_groups(t, True)
@@ -322,6 +317,33 @@ def build_pc(donor_zif, donor_zig, nodes, out_zif, out_zig, folder, road_png=Non
             fl += [(mn, ff + off) for mn, ff in p_[4]]
             off += len(p_[1])
         parts = head + [["_".join(p_[0] for p_ in tail)[:40], V, UV, None, fl]]
+    # the PC format indexes a primitive with 16 bits and one material = one primitive: split a material with too many vertices into several material names with the same texture
+    for part in parts:
+        newm = []
+        byname = {}
+        for mn, ff in part[4]:                               # the same material can come from several merged parts
+            byname.setdefault(mn, []).append(np.asarray(ff, int))
+        for mn, ff in [(k, np.vstack(v)) for k, v in byname.items()]:
+            ff = np.asarray(ff, int)
+            if len(ff) <= 20000:                              # the OBJ round trip may not share vertices: keep triangles x 3 under the 16-bit limit
+                newm.append((mn, ff))
+                continue
+            cen = part[1][ff].mean(1)
+            order = np.argsort(cen[:, 0] * 1.0 + cen[:, 2] * 1e-3)
+            chunks = [list(order[i:i + 20000]) for i in range(0, len(order), 20000)]
+            for k, c in enumerate(chunks):
+                if not c:
+                    continue
+                nn = mn if k == 0 else "%s_c%d" % (mn, k)
+                if k and mn in mats:
+                    mats[nn] = mats[mn]
+                newm.append((nn, ff[np.array(c)]))
+        part[4] = newm
+    for name, rgba in mats.items():
+        Image.fromarray(np.asarray(rgba, np.uint8), "RGBA").save(os.path.join(folder, name + ".png"))
+    with open(os.path.join(folder, "scratch.mtl"), "w") as f:
+        for name in mats:
+            f.write("newmtl %s\nKd 1 1 1\nmap_Kd %s.png\n\n" % (name, name))
     chosen = {ti: parts[k] for k, ti in enumerate(clean[:len(parts)])}
     if not blank_only and len(chosen) < len(parts):
         raise ValueError("the donor's track.Forest has no still (non-animated) tree with geometry - pick another donor track")
@@ -610,13 +632,65 @@ def mobile_to_pc(sif, sig, out_zif, out_zig, folder, scale_factor=1.0, flip=True
     return finish_pc(nodes, sgeom, sscene, donor, dz, dg, folder, out_zif, out_zig, checkpoints, compress, brightness, start_back, log)
 
 
-def road_walls(nodes, height=16.0, depth=6.0, margin=1.5, dy=7.0):
+def _floor_points(geom):
+    """Vertices and centroids of the upward-facing triangles of [(P, T, ...)]: a point cloud of drivable floor."""
+    if not geom:
+        return None
+    out = []
+    for g in geom:
+        P, T = np.asarray(g[0], float), np.asarray(g[1], int).reshape(-1, 3)
+        if not len(T):
+            continue
+        n = np.cross(P[T[:, 1]] - P[T[:, 0]], P[T[:, 2]] - P[T[:, 0]])
+        n = n / np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-12)
+        up = T[n[:, 1] > 0.6]
+        out.append(P[up].mean(1))
+        out.append(P[np.unique(up)])
+    return np.vstack(out) if out else None
+
+
+def _clear_corridor(nodes, V, W, log=print):
+    """Drop the non-floor collision triangles that hang inside the drivable corridor above the road (animated creatures, gates, props the original
+    moves or breaks, decoration the racing line passes through): they would block the road."""
+    from scipy.spatial import cKDTree
+    P = np.array([np.asarray(n["pos"], float) for n in nodes])
+    Fw = np.array([np.asarray(n["fwd"], float) for n in nodes])
+    Wd = np.array([float(n["width"]) for n in nodes])
+    A, B, C = (V[W[:, i]].astype(np.float64) for i in range(3))
+    nrm = np.cross(B - A, C - A)
+    nrm = nrm / np.maximum(np.linalg.norm(nrm, axis=1, keepdims=True), 1e-12)
+    cen = (A + B + C) / 3
+    kd = cKDTree(P[:, [0, 2]])
+    # sample every triangle (corners, edge midpoints, centroid and an interior grid for big ones): a large cliff / gate face crossing the road has its centroid far away
+    ws = [(1, 0, 0), (0, 1, 0), (0, 0, 1), (.5, .5, 0), (0, .5, .5), (.5, 0, .5), (1 / 3, 1 / 3, 1 / 3)]
+    g = 6
+    ws += [(i / g, j / g, 1 - i / g - j / g) for i in range(1, g) for j in range(1, g - i)]
+    bad = np.zeros(len(W), bool)
+    for wa, wb, wc in ws:
+        pt = A * wa + B * wb + C * wc
+        d, k = kd.query(pt[:, [0, 2]])
+        f = Fw[k].copy()
+        f[:, 1] = 0
+        f /= np.maximum(np.linalg.norm(f, axis=1, keepdims=True), 1e-9)
+        lat = np.stack([-f[:, 2], np.zeros(len(f)), f[:, 0]], 1)
+        r = pt - P[k]
+        bad |= (np.abs((r * lat).sum(1)) < 0.45 * Wd[k]) & (np.abs((r * f).sum(1)) < 12) & (r[:, 1] > 0.7) & (r[:, 1] < 10)
+    bad &= nrm[:, 1] < 0.7                                # below the PC road/wall split (0.7): steep rock faces count as walls
+    log("collision: %d triangles hanging inside the road corridor removed" % int(bad.sum()))
+    return W[~bad]
+
+
+def road_walls(nodes, height=16.0, depth=6.0, margin=1.5, dy=7.0, floor=None):
     """Invisible walls along both road edges (vertical quads facing the road), skipped where another part of the lap passes over / under the wall segment."""
     N = len(nodes)
     P = np.array([np.asarray(n["pos"], float) for n in nodes])
     from scipy.spatial import cKDTree
     kd = cKDTree(P[:, [0, 2]])
     V, T = [], []
+    fkd = fy = None
+    if floor is not None and len(floor):
+        fkd = cKDTree(floor[:, [0, 2]])
+        fy = floor[:, 1]
     for side in (+1.0, -1.0):
         pts = []
         for n in nodes:
@@ -637,6 +711,18 @@ def road_walls(nodes, height=16.0, depth=6.0, margin=1.5, dy=7.0):
                     break
             if skip:
                 continue
+            if fkd is not None:                              # drivable floor just outside the edge (a shortcut, a side path): no wall there
+                lat_o = (a - P[i])
+                lat_o[1] = 0
+                lat_o = lat_o / max(np.linalg.norm(lat_o), 1e-9)
+                open_side = False
+                for dd in (3.5, 7.0, 11.0):
+                    q0 = m + lat_o * dd
+                    if any(abs(fy[j] - m[1]) < 4.0 for j in fkd.query_ball_point(q0[[0, 2]], 3.5)):
+                        open_side = True
+                        break
+                if open_side:
+                    continue
             q = [a + [0, -depth, 0], b + [0, -depth, 0], b + [0, height, 0], a + [0, height, 0]]
             k = len(V)
             V.extend(q)
@@ -651,7 +737,7 @@ def road_walls(nodes, height=16.0, depth=6.0, margin=1.5, dy=7.0):
     return np.array(V, float).reshape(-1, 3), np.array(T, int).reshape(-1, 3)
 
 
-def finish_pc(nodes, sgeom, sscene, donor, dz, dg, folder, out_zif, out_zig, checkpoints=3, compress=False, brightness=0.8, start_back=0.0, log=print, solid=None, skip=None, walls="floor"):
+def finish_pc(nodes, sgeom, sscene, donor, dz, dg, folder, out_zif, out_zig, checkpoints=3, compress=False, brightness=0.8, start_back=0.0, log=print, solid=None, skip=None, walls="floor", floor_geom=None):
     """Second half of mobile_to_pc: collision from the (scaled) solid geometry near the racing line, the visible model `sscene` on the PC template, lap data, logic."""
     import os
     import zlib
@@ -660,7 +746,11 @@ def finish_pc(nodes, sgeom, sscene, donor, dz, dg, folder, out_zif, out_zig, che
     sv, stt = MT.solid_geometry(sgeom, [n["pos"] for n in nodes], float(np.median([n["width"] for n in nodes])), solid, skip)
     V, W, _ = colibuild.weld(sv, stt)
     V, W = _snap_and_fill(nodes, V, W, log)
+    if walls == "road":
+        W = _clear_corridor(nodes, V, W, log)
     log("racing line: %d waypoints, collision %d triangles" % (len(nodes), len(W)))
+    if os.environ.get("SASR_DEBUG_COLL"):
+        np.savez(os.environ["SASR_DEBUG_COLL"], V=V, W=W, P=np.array([n["pos"] for n in nodes], float), F=np.array([n["fwd"] for n in nodes], float), WD=np.array([n["width"] for n in nodes], float))
     from . import sifpcimport as _PI
     _PI.TRACK_REF = True
     global TEX_GAIN
@@ -692,7 +782,7 @@ def finish_pc(nodes, sgeom, sscene, donor, dz, dg, folder, out_zif, out_zig, che
         # the racing line already holds the road edges (Transformed navigation): no floor fitting, low invisible walls along both edges,
         # left out where another stretch of the road crosses over / under them (bridges of a figure-8)
         hs = np.where(up, road_h, wall_h)
-        bv, bt = road_walls(nodes)
+        bv, bt = road_walls(nodes, floor=_floor_points(floor_geom))
     else:
         from scipy.sparse import coo_matrix
         from scipy.sparse.csgraph import connected_components

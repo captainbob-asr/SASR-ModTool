@@ -249,6 +249,10 @@ def import_obj(zif_path, zig_path, folder, out_zif, out_zig, all_lods=False, tol
         al = all_lods
         groups = S.tree_groups(fo.trees[ti], al)
         objs, GL = WI._parse_obj(path, raw_v=True)          # PC stores V the other way round from Wii
+        _sc = os.path.splitext(path)[0] + ".skin.npz"       # optional: own skin weights per OBJ vertex (Big branch ids + weights)
+        if os.path.exists(_sc):
+            _z = np.load(_sc)
+            GL["ext_skin"] = (np.asarray(_z["ids"], np.int64), np.asarray(_z["w"], np.float64))
         by_bidx = {}
         for ob in objs:
             by_bidx.setdefault(ob[0], []).append(ob)
@@ -921,7 +925,16 @@ def _replace_mesh(pc, fi, tree, bidx, gname, prims, ob, GL, groups, objpath, all
                 new_mats[k] = _new_material(pc, fi, k, None, 0, sifpc.S._cstr(Fm, u32(Fm, k + 0x7C)) + "_flat")
     allP = np.asarray([GL["v"][c[0]] for _m, cs in ob["faces"] for c in cs], np.float64)
     skinned_mesh = oK is not None
-    if skinned_mesh:
+    ext = GL.get("ext_skin")
+    ext_pal = None
+    if ext is not None and skinned_mesh:
+        _vi = sorted({c[0] for _m, cs in ob["faces"] for c in cs})
+        _ids, _w = ext[0][_vi], ext[1][_vi]
+        used = sorted({int(b_) for b_, w_ in zip(_ids.ravel(), _w.ravel()) if w_ > 0})
+        _set_palette(pc, fi, mesh, used, tree)
+        _set_sphere(pc, fi, mesh, allP)
+        ext_pal = {b_: k for k, b_ in enumerate(used)}
+    elif skinned_mesh:
         allP_fit = WI._arm_fit(allP, allP, oP)
     done = set()
     summary = []
@@ -932,12 +945,13 @@ def _replace_mesh(pc, fi, tree, bidx, gname, prims, ob, GL, groups, objpath, all
         faces = groups_new.get(mkey) if mkey not in done else None
         done.add(mkey)
         if faces:
-            cid, P, N, UV, tris = {}, [], [], [], []
+            cid, P, N, UV, tris, VI = {}, [], [], [], [], []
             for corners in faces:
                 ids = []
                 for c in corners:
                     if c not in cid:
                         cid[c] = len(P)
+                        VI.append(c[0])
                         P.append(GL["v"][c[0]])
                         UV.append(GL["vt"][c[1]] if c[1] >= 0 and GL["vt"] else [0, 0])
                         N.append(GL["vn"][c[2]] if c[2] >= 0 and GL["vn"] else [0, 1, 0])
@@ -945,7 +959,7 @@ def _replace_mesh(pc, fi, tree, bidx, gname, prims, ob, GL, groups, objpath, all
                 for i in range(1, len(ids) - 1):
                     tris += [ids[0], ids[i], ids[i + 1]]
             P = np.asarray(P, np.float64)
-            if skinned_mesh:
+            if skinned_mesh and ext_pal is None:
                 P = WI._arm_fit(P, allP, oP)
         else:
             P = np.asarray([[0, 0, 0], [1e-3, 0, 0], [0, 1e-3, 0]], np.float64)
@@ -963,6 +977,14 @@ def _replace_mesh(pc, fi, tree, bidx, gname, prims, ob, GL, groups, objpath, all
                 q[int(np.argmax(wts[i]))] += 255 - sum(q)
                 for k in range(4):
                     skin[i, k] = (q[k], pal.get(int(ids[i, k]), 0) if wts[i, k] > 0 else 0)
+        elif (1, 0) in wp.pc_src["els"] and skinned_mesh and ext_pal is not None and faces:
+            skin = np.zeros((len(P), 4, 2), np.uint8)
+            for i, vi in enumerate(VI):
+                ws = ext[1][vi]
+                q = [int(round(x * 255)) for x in ws]
+                q[int(np.argmax(ws))] += 255 - sum(q)
+                for k in range(4):
+                    skin[i, k] = (q[k], ext_pal.get(int(ext[0][vi][k]), 0) if ws[k] > 0 else 0)
         elif (1, 0) in wp.pc_src["els"] and skinned_mesh:
             idx, dist = WI._nearest(P, oP, 3)
             skin = np.zeros((len(P), 4, 2), np.uint8)

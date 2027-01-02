@@ -101,12 +101,12 @@ def _descs(rec):
     return out
 
 
-def _segments(rec, descs):
+def _segments(rec, descs, multi=False):
     u = lambda o: struct.unpack_from("<I", rec, o)[0]
     segs = []
     for q in range(0x40, len(rec) - 0x38, 4):
         # words 7, 8, 9 of the entry are the PARENT pointers of its position, normal and UV stream descriptors, word 10 that of the index buffer
-        if u(q) == 3 and u(q + 16) == 1 and u(q + 8) < 0x100000 and u(q + 12) < 0x1000000 and u(q + 28) < len(rec) and u(q + 40) < len(rec):
+        if u(q) == 3 and (u(q + 16) == 1 or (multi and 1 < u(q + 16) <= 64)) and u(q + 8) < 0x100000 and u(q + 12) < 0x1000000 and u(q + 28) < len(rec) and u(q + 40) < len(rec):
             par = {v[2]: p for p, v in descs.items()}
             if u(q + 28) in par and u(q + 32) in par:
                 segs.append(dict(q=q, w5=u(q + 20), w11=u(q + 44), w12=u(q + 48), mat=u(q + 4), base=u(q + 8), first=u(q + 12), pos=par[u(q + 28)], nrm=par[u(q + 32)],
@@ -798,32 +798,31 @@ def model_meshes(cpu, gpu, o, size, al=None):
     al = al or _allocs(cpu)
     rec = cpu[o:o + size]
     descs = _descs(rec)
-    segs = _segments(rec, descs)
+    segs = _segments(rec, descs, True)
     goff, alloc = al[o]
     hashes = _mat_hashes(rec)
     out = []
-    for s in segs:
+    for k_seg, s in enumerate(segs):
         ip, iv = next(((p, v) for p, v in descs.items() if v[2] == s["idx"] and v[1] in (2, 4)), (None, None))
         if iv is None:
             continue
-        starts = sorted({x["first"] for x in segs if x["idx"] == s["idx"]} | {iv[0]})
-        end = starts[starts.index(s["first"]) + 1] if s["first"] in starts and starts.index(s["first"]) + 1 < len(starts) else iv[0]
-        dt = "<u2" if iv[1] == 2 else "<u4"
-        ind = np.frombuffer(gpu, dt, end - s["first"], goff + iv[3] + s["first"] * iv[1]).astype(np.int64)
-        ind = ind[:len(ind) // 3 * 3]
-        if len(ind) < 3:
+        # the sector record (index count, vertex count) sits 0x2c after the pointer in the segment entry; the range up to the next segment is not reliable
+        ne, nvx = struct.unpack_from("<I", rec, s["w5"] + 0x2C + 0x10)[0], struct.unpack_from("<I", rec, s["w5"] + 0x2C + 0x18)[0]
+        if not 0 < ne < 4000000 or ne % 3 or not 0 < nvx < 1000000:
             continue
+        dt = "<u2" if iv[1] == 2 else "<u4"
+        ind = np.frombuffer(gpu, dt, ne, goff + iv[3] + s["first"] * iv[1]).astype(np.int64)
         pv = descs[s["pos"]]
-        vc = int(ind.max()) + 1
-        if s["base"] + vc > pv[0]:
+        vc = nvx
+        if int(ind.max()) >= vc or s["base"] + vc > pv[0]:
             continue
         PB = _stream(rec, gpu, goff, alloc, pv, s["base"], s["base"] + vc)
         P = np.ascontiguousarray(PB[:, :12]).view("<f4").reshape(vc, 3).astype(np.float64)
-        nv = descs[s["nrm"]]
+        nv = descs[s["nrm"]] if s["nrm"] is not None else (0, 0, 0, 0)
         N = None
-        if nv[1] == 8:
+        if nv[1] in (8, 16):                              # half4 normal (+ half4 tangent in the 16 byte level streams)
             NB = _stream(rec, gpu, goff, alloc, nv, s["base"], s["base"] + vc)
-            N = np.ascontiguousarray(NB).view("<f2").reshape(vc, 4)[:, :3].astype(np.float64)
+            N = np.ascontiguousarray(NB[:, :8]).view("<f2").reshape(vc, 4)[:, :3].astype(np.float64)
         UV = None
         uvd = descs.get(s["uv"]) if s.get("uv") else None
         if uvd is not None and uvd[1] in (4, 8):
@@ -831,5 +830,54 @@ def model_meshes(cpu, gpu, o, size, al=None):
             UV = (np.ascontiguousarray(UB[:, 4:8]) if uvd[1] == 8 else np.ascontiguousarray(UB)).view("<f2").reshape(vc, 2).astype(np.float64)
         T = ind.reshape(-1, 3)
         T = T[(T[:, 0] != T[:, 1]) & (T[:, 1] != T[:, 2]) & (T[:, 0] != T[:, 2])]
-        out.append(dict(P=P, T=T, N=N, UV=UV, mat=hashes[s["mat"]] if s["mat"] < len(hashes) else None))
+        out.append(dict(P=P, T=T, N=N, UV=UV, mat=hashes[s["mat"]] if s["mat"] < len(hashes) else None, seg=k_seg))
+    return out
+
+
+def model_instances(rec):
+    """{segment number: [4x4 world matrices (row vector convention)] or None for 'drawn where it is stored'} from the render command stream of a model record.
+
+    The stream is a chain of (type, size, ...) commands ending with type 2.  Type 6 / 16 set up the instances (count, matrix offset from the stream start)
+    that the following type 1 (render segment) commands draw; a count of 0 means the stored positions."""
+    n = len(rec)
+    best = None
+    for st in range(0, n - 8, 4):
+        t, sz = struct.unpack_from("<hh", rec, st)
+        if t not in (0, 1, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15, 16, 17) or not 4 <= sz <= 0x80:
+            continue
+        p, cnt, has1 = st, 0, False
+        while p + 4 <= n:
+            t, sz = struct.unpack_from("<hh", rec, p)
+            if t == 2:
+                break
+            if not 0 <= t <= 17 or not 4 <= sz <= 0x80:
+                p = -1
+                break
+            has1 |= t == 1
+            p += sz
+            cnt += 1
+        if p > 0 and has1 and cnt >= 3 and (best is None or cnt > best[1]):
+            best = (st, cnt)
+            break
+    if best is None:
+        return {}
+    base = best[0]
+    out, cur, p = {}, None, base
+    while p + 4 <= n:
+        t, sz = struct.unpack_from("<hh", rec, p)
+        if t == 2:
+            break
+        if t in (6, 16):
+            ni, _cs, _rm, mo = struct.unpack_from("<hhii", rec, p + 4)
+            if ni > 0 and 0 <= base + mo and base + mo + 64 * ni <= n:
+                cur = [np.frombuffer(rec, "<f4", 16, base + mo + 64 * i).reshape(4, 4).astype(np.float64) for i in range(ni)]
+            else:
+                cur = None
+        elif t == 1:
+            seg = struct.unpack_from("<h", rec, p + 4)[0]
+            if cur is None:
+                out.setdefault(seg, None)
+            else:
+                out[seg] = (out.get(seg) or []) + cur
+        p += sz
     return out

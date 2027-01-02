@@ -404,7 +404,20 @@ def exact_names(ents):
         h = name_hash("game:\\" + rel)
         if h in want:
             out[h] = place(rel)
+    for full in _x360_filenames():                # the list of game file names (Resource/...), hashed as game:\\...
+        h = name_hash("game:\\" + full.replace("/", "\\"))
+        if h in want and h not in out:
+            out[h] = full
     return out
+
+
+def _x360_filenames():
+    import lzma
+    p = os.path.join(os.path.dirname(__file__), "data", "x360_filenames.txt.xz")
+    try:
+        return lzma.open(p, "rt", encoding="latin-1").read().split("\n")
+    except OSError:
+        return []
 
 
 def _norm(n):

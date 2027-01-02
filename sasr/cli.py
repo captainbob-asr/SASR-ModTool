@@ -131,6 +131,12 @@ def main(argv=None):
     p.add_argument("sif"); p.add_argument("sig"); p.add_argument("out_sif"); p.add_argument("out_sig")
     p.add_argument("--tree", type=int, action="append", required=True, help="tree number as in the sif-export file names (_tree01 = 1); repeatable")
     p.add_argument("--texture", required=True, help="texture name, e.g. GONGON_D"); p.add_argument("--only-from", help="only materials that draw this texture now, e.g. AIAI_DF")
+    p = sub.add_parser("sif-cutout", help="Wii .sif/.sig: give pictures that are in the model (eyes, strings) a transparent background and make their materials alpha-blended (a swapped-in model's eyes draw on a black rectangle otherwise)")
+    p.add_argument("sif"); p.add_argument("sig"); p.add_argument("out_sif"); p.add_argument("out_sig")
+    p.add_argument("--texture", action="append", required=True, help="texture name, e.g. sk81_strongbad_eyesopen (every copy in the model is patched); repeatable")
+    p.add_argument("--mode", choices=["black", "outline"], default="black", help="black: the black background around the picture becomes transparent; outline: the picture is an outline, regions alternate transparent/solid from the border")
+    p = sub.add_parser("stz-strings-into", help="PC .stz: copy the strings (by hash) of one .stz into another of the same screen; everything else stays as in the base (e.g. put prototype text into a retail file)")
+    p.add_argument("base"); p.add_argument("source"); p.add_argument("out")
     p = sub.add_parser("sif-import", help="write edited OBJ geometry (from sif-export) back into a copy of a Wii .sif/.sig (a different vertex count rebuilds the mesh: experimental)")
     p.add_argument("sif"); p.add_argument("sig"); p.add_argument("folder", help="folder with the edited *_treeNN.obj files")
     p.add_argument("out_sif"); p.add_argument("out_sig")
@@ -213,6 +219,10 @@ def main(argv=None):
     p.add_argument("--compress", action="store_true", help="save both files zlib-compressed (about 7x smaller)")
     p.add_argument("--start-back", type=float, default=0.0)
     p.add_argument("--brightness", type=float, default=0.8)
+    p = sub.add_parser("zif-remove-bone", help="PC model .zif/.zig: remove a leaf bone from a tree (rest pose, links, bone palettes, its keys in every animation clip) and optionally the primitives of given materials, e.g. Amigo's hat: --tree 1 --bone Hat --material HatShader (writes a new .zif; the .zig is not changed; untested in game)")
+    p.add_argument("zif"); p.add_argument("zig"); p.add_argument("out_zif")
+    p.add_argument("--tree", type=int, required=True); p.add_argument("--bone", required=True)
+    p.add_argument("--material", action="append", default=[], help="also remove every primitive using this material name (repeatable)")
     p = sub.add_parser("coli-export-obj", help="PC track .zif: export the COLI collision mesh as OBJ")
     p.add_argument("zif"); p.add_argument("out_obj")
     p = sub.add_parser("coli-replace", help="PC track .zif: rebuild the COLI collision chunk (with its octree) from an OBJ mesh")
@@ -743,6 +753,10 @@ def main(argv=None):
             spc2pc.convert(a.cpu_spc, a.gpu_spc, a.navpc, a.out_zif, a.out_zig, tmp, scale_factor=a.scale_factor, line=a.line, reverse=a.reverse,
                            models=set(a.models.split(",")) if a.models else None, checkpoints=a.checkpoints, max_tex=a.max_tex, compress=a.compress,
                            brightness=a.brightness, start_back=a.start_back)
+    elif a.cmd == "zif-remove-bone":
+        from . import removebone
+        open(a.out_zif, "wb").write(removebone.remove_bone(_read(a.zif), _read(a.zig), a.tree, a.bone, a.material))
+        print("wrote", a.out_zif)
     elif a.cmd == "coli-export-obj":
         from . import colibuild
         body = colibuild.find_coli(_read(a.zif))
@@ -892,6 +906,16 @@ def main(argv=None):
         from . import sifwiiimport
         try:
             sifwiiimport.retexture(a.sif, a.sig, a.out_sif, a.out_sig, a.tree, a.texture, a.only_from)
+        except (ValueError, OSError, struct.error) as e:
+            print("error:", e)
+            return 1
+    elif a.cmd == "stz-strings-into":
+        from . import stzstrings
+        stzstrings.strings_into(a.base, a.source, a.out)
+    elif a.cmd == "sif-cutout":
+        from . import sifwiicutout
+        try:
+            sifwiicutout.cutout(a.sif, a.sig, a.out_sif, a.out_sig, a.texture, a.mode)
         except (ValueError, OSError, struct.error) as e:
             print("error:", e)
             return 1
